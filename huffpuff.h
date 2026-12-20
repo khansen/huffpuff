@@ -18,16 +18,18 @@
 #ifndef HUFFPUFF_H
 #define HUFFPUFF_H
 
+#include <stddef.h>
+
 /* A Huffman code */
 struct huffman_code {
-    int code;
+    unsigned long long code;
     int length;
 };
 
 /* A Huffman node */
 struct huffman_node {
     int symbol;
-    int weight;
+    size_t weight;
     struct huffman_node *left;
     struct huffman_node *right;
     struct huffman_code code;
@@ -35,7 +37,7 @@ struct huffman_node {
 
 typedef struct huffman_node huffman_node_t;
 
-huffman_node_t *huffman_create_node(int, int, huffman_node_t *, huffman_node_t *);
+huffman_node_t *huffman_create_node(int, size_t, huffman_node_t *, huffman_node_t *);
 void huffman_delete_node(huffman_node_t *);
 huffman_node_t *huffman_build_tree(huffman_node_t **, int);
 

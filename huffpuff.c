@@ -18,9 +18,21 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <sys/stat.h>
 #include "huffpuff.h"
 #include "charmap.h"
+
+static void *resize(void *p, size_t size)
+{
+    void *result = realloc(p, size);
+    if (!result) {
+        fprintf(stderr, "huffpuff: out of memory\n");
+        exit(EXIT_FAILURE);
+    }
+    return result;
+}
 
 /**
  * Creates a Huffman node.
@@ -30,9 +42,9 @@
  * @param right The node's right child
  * @return The new node
  */
-huffman_node_t *huffman_create_node(int symbol, int weight, huffman_node_t *left, huffman_node_t *right)
+huffman_node_t *huffman_create_node(int symbol, size_t weight, huffman_node_t *left, huffman_node_t *right)
 {
-    huffman_node_t *node = (huffman_node_t *)malloc(sizeof(huffman_node_t));
+    huffman_node_t *node = resize(NULL, sizeof(*node));
     node->symbol = symbol;
     node->weight = weight;
     node->left = left;
@@ -61,10 +73,14 @@ void huffman_delete_node(huffman_node_t *node)
  * @param length Current length (in bits)
  * @param code Current code
  */
-static void huffman_generate_codes(huffman_node_t *node, int length, int code)
+static void huffman_generate_codes(huffman_node_t *node, int length, unsigned long long code)
 {
     if (!node)
         return;
+    if (length > 64) {
+        fprintf(stderr, "huffpuff: code exceeds 64 bits\n");
+        exit(EXIT_FAILURE);
+    }
     node->code.length = length;
     node->code.code = code;
     if (node->symbol == -1) {
@@ -113,59 +129,30 @@ huffman_node_t *huffman_build_tree(huffman_node_t **nodes, int nodecount)
     return root;
 }
 
-struct huffman_node_list {
-    struct huffman_node_list *next;
-    huffman_node_t *node;
-};
-
-typedef struct huffman_node_list huffman_node_list_t;
-
-/**
- * Writes codes for nodes in a Huffman tree recursively.
- * @param out File to write to
- * @param root Root node of Huffman tree
- */
-static void write_huffman_codes(FILE *out, huffman_node_t *root,
+/* Traverse in breadth-first order. A binary tree with at most 256
+   leaves has at most 511 nodes. */
+static void write_huffman_codes(FILE *out, const huffman_node_t *root,
                                 const unsigned char *charmap,
                                 const char *label_prefix)
 {
-    huffman_node_list_t *current;
-    huffman_node_list_t *tail;
-    if (root == 0)
+    if (!root)
         return;
-    current = (huffman_node_list_t*)malloc(sizeof(huffman_node_list_t));
-    current->node = root;
-    current->next = 0;
-    tail = current;
-    while (current) {
-        huffman_node_list_t *tmp;
-        huffman_node_t *node;
-        node = current->node;
-        /* label */
+    const huffman_node_t *queue[511] = {root};
+    size_t end = 1;
+    for (size_t i = 0; i < end; ++i) {
+        const huffman_node_t *node = queue[i];
         if (node != root)
-            fprintf(out, "%snode_%d_%d: ", label_prefix,
+            fprintf(out, "%snode_%llu_%d: ", label_prefix,
                     node->code.code, node->code.length);
         if (node->symbol != -1) {
-            /* a leaf node */
             fprintf(out, ".db $00, $%.2X\n", charmap[node->symbol]);
         } else {
-            /* an interior node -- print pointers to children */
-            huffman_node_list_t *succ;
-            fprintf(out, ".db %snode_%d_%d-$, %snode_%d_%d-$+1\n",
-                    label_prefix, node->code.code << 1, node->code.length+1,
-                    label_prefix, (node->code.code << 1) | 1, node->code.length+1);
-            /* add child nodes to list */
-            succ = (huffman_node_list_t*)malloc(sizeof(huffman_node_list_t));
-            succ->node = node->left;
-            succ->next = (huffman_node_list_t*)malloc(sizeof(huffman_node_list_t));
-            succ->next->node = node->right;
-            succ->next->next = 0;
-            tail->next = succ;
-            tail = succ->next;
+            fprintf(out, ".db %snode_%llu_%d-$, %snode_%llu_%d-$+1\n",
+                    label_prefix, node->left->code.code, node->left->code.length,
+                    label_prefix, node->right->code.code, node->right->code.length);
+            queue[end++] = node->left;
+            queue[end++] = node->right;
         }
-        tmp = current->next;
-        free(current);
-        current = tmp;
     }
 }
 
@@ -174,13 +161,25 @@ struct string_list {
     struct string_list *next;
     unsigned char *text;
     unsigned char *huff_data;
-    int huff_size;
+    size_t huff_size;
 };
 
 typedef struct string_list string_list_t;
 
 /* The end-of-string token. */
 #define STRING_SEPARATOR 0x0A
+
+static int read_char(FILE *in)
+{
+    int c = fgetc(in);
+    if (c == '\r') {
+        int next = fgetc(in);
+        if (next != '\n' && next != EOF)
+            ungetc(next, in);
+        return STRING_SEPARATOR;
+    }
+    return c;
+}
 
 /**
  * Reads strings from a file and computes the frequencies of the characters.
@@ -189,14 +188,14 @@ typedef struct string_list string_list_t;
  * @param total_length If not NULL, the total number of characters is stored here
  * @return The resulting list of strings
  */
-string_list_t *read_strings(FILE *in, int ignore_case, int *freq,
-                            int *total_length, int *string_count)
+static string_list_t *read_strings(FILE *in, int ignore_case, size_t *freq,
+                                   size_t *total_length, size_t *string_count)
 {
     unsigned char *buf;
     string_list_t *head;
     string_list_t **nextp;
-    int max_len;
-    int i;
+    size_t max_len;
+    size_t i;
     if (string_count)
         *string_count = 0;
 
@@ -208,35 +207,45 @@ string_list_t *read_strings(FILE *in, int ignore_case, int *freq,
     head = NULL;
     nextp = &head;
     max_len = 64;
-    buf = (unsigned char *)malloc(max_len);
+    buf = resize(NULL, max_len);
     if (total_length)
         *total_length = 0;
-    while (!feof(in)) {
+    while (!feof(in) && !ferror(in)) {
         /* Read one string (all chars until STRING_SEPARATOR) into temp buffer */
         int c;
         int in_comment = 0;
         i = 0;
-        while (((c = fgetc(in)) != -1) && (c != STRING_SEPARATOR)) {
+        while ((c = read_char(in)) != EOF && c != STRING_SEPARATOR) {
+            if (in_comment)
+                continue;
+            if (c == 0) {
+                fprintf(stderr, "huffpuff: unexpected NUL byte in text input\n");
+                exit(EXIT_FAILURE);
+            }
             if (c == '\\') {
                 /* Check for line escape */
                 int d;
-                d = fgetc(in);
+                d = read_char(in);
                 if (d == STRING_SEPARATOR) {
                     continue;
                 } else if (d == '#') {
                     c = '#';
                 } else {
-                    ungetc(d, in);
+                    if (d != EOF)
+                        ungetc(d, in);
                 }
             } else if ((i == 0) && (c == '#')) {
                 in_comment = 1;
-	    }
-            if (in_comment)
                 continue;
+            }
             if (i == max_len) {
                 /* Allocate larger buffer */
-                max_len += 64;
-                buf = (unsigned char *)realloc(buf, max_len);
+                if (max_len > SIZE_MAX / 2) {
+                    fprintf(stderr, "huffpuff: string too long\n");
+                    exit(EXIT_FAILURE);
+                }
+                max_len *= 2;
+                buf = resize(buf, max_len);
             }
             if (ignore_case && (c >= 'A') && (c <= 'Z'))
                 c += 0x20;
@@ -246,8 +255,8 @@ string_list_t *read_strings(FILE *in, int ignore_case, int *freq,
 
         if (i > 0) {
             /* Add string to list */
-            string_list_t *lst = (string_list_t *)malloc(sizeof(string_list_t));
-            lst->text = (unsigned char *)malloc(i+1);
+            string_list_t *lst = resize(NULL, sizeof(*lst));
+            lst->text = resize(NULL, i + 1);
             lst->huff_data = 0;
             lst->huff_size = 0;
             memcpy(lst->text, buf, i);
@@ -271,199 +280,74 @@ string_list_t *read_strings(FILE *in, int ignore_case, int *freq,
  * @param codes Mapping from character to Huffman node
  * @return The size of the encoded string data
  */
-static int encode_strings(string_list_t *head, huffman_node_t * const *codes,
-                          int append_byte)
+static size_t encode_strings(string_list_t *head, huffman_node_t * const *codes,
+                             int append_byte)
 {
-    string_list_t *string;
-    unsigned char *buf = 0;
-    int maxlen = 0;
-    int total_size = 0;
-    /* Do all strings. */
-    for (string = head; string != NULL; string = string->next) {
-        /* Do all characters in string. */
-        unsigned char enc = 0;
-        int i;
-        int len = 0;
-        int bitnum = 7;
-        const unsigned char *p = string->text;
-        int apd = append_byte;
-        while (1) {
-            const huffman_node_t *node;
-            unsigned char c;
-            if (*p) {
-                c = *(p++);
-            } else if (apd != -1) {
-                c = (unsigned char)append_byte;
-                apd = -1;
-            } else {
-                break;
-            }
-            node = codes[c];
-            for (i = node->code.length-1; i >= 0; i--) {
-                enc |= ((node->code.code >> i) & 1) << bitnum--;
-                if (bitnum < 0) {
-                    if (len == maxlen) {
-                        maxlen += 128;
-                        buf = (unsigned char *)realloc(buf, maxlen);
-                    }
-                    buf[len++] = enc;
-                    bitnum = 7;
-                    enc = 0;
+    size_t total = 0;
+    for (string_list_t *str = head; str; str = str->next) {
+        size_t capacity = 0;
+        size_t bits = 0;
+        for (const unsigned char *p = str->text; *p || append_byte >= 0; ++p) {
+            int symbol = *p ? *p : append_byte;
+            const struct huffman_code *code = &codes[symbol]->code;
+            for (int bit = code->length - 1; bit >= 0; --bit) {
+                if (bits / 8 == capacity) {
+                    capacity = capacity ? capacity * 2 : 128;
+                    str->huff_data = resize(str->huff_data, capacity);
                 }
+                if (bits % 8 == 0)
+                    str->huff_data[bits / 8] = 0;
+                if ((code->code >> bit) & 1)
+                    str->huff_data[bits / 8] |= (unsigned char)(0x80u >> (bits % 8));
+                ++bits;
             }
+            if (!*p)
+                break; /* appended byte */
         }
-        if (bitnum != 7) {  /* write last few bits */
-            if (len == maxlen) {
-                maxlen += 128;
-                buf = (unsigned char *)realloc(buf, maxlen);
-            }
-            buf[len++] = enc;
-        }
-        /* Store encoded buffer */
-        string->huff_data = (unsigned char *)malloc(len);
-        memcpy(string->huff_data, buf, len);
-        string->huff_size = len;
-        total_size += len;
+        str->huff_size = (bits + 7) / 8;
+        total += str->huff_size;
     }
-    free(buf);
-    return total_size;
+    return total;
 }
 
-/**
- * Decodes a Huffman-encoded string; helpful for debugging.
- * @param root Root node of Huffman tree
- * @param data Encoded data
- * @param len Length of string
- * @param out Where to store decoded string
- */
-static void decode_string(huffman_node_t *root, const unsigned char *data,
-                          int len, unsigned char *out)
+/* Verify each decoded symbol, including the optional terminator. */
+static int verify_data_integrity(const string_list_t *head,
+                                 const huffman_node_t *root, int append_byte)
 {
-    huffman_node_t *n;
-    int mask = 0;
-    unsigned char bite;
-    int i;
-    for (i = 0; i < len; ++i) {
-        n = root;
-        while (1) {
-            if (n->symbol != -1) {
-                out[i] = (char)n->symbol;
+    for (const string_list_t *str = head; str; str = str->next) {
+        size_t bit = 0;
+        for (const unsigned char *p = str->text; *p || append_byte >= 0; ++p) {
+            const huffman_node_t *node = root;
+            while (node->symbol == -1) {
+                if (bit / 8 >= str->huff_size)
+                    return 0;
+                int right = str->huff_data[bit / 8] & (0x80 >> (bit % 8));
+                node = right ? node->right : node->left;
+                ++bit;
+            }
+            if (node->symbol != (*p ? *p : append_byte))
+                return 0;
+            if (!*p)
                 break;
-            }
-            if (!mask) {
-                bite = *(data++);
-                mask = 0x80;
-            }
-            int isset = (bite & mask) != 0;
-            mask >>= 1;
-            if (isset)
-                n = n->right;
-            else
-                n = n->left;
         }
     }
-    out[len] = 0;
-}
-
-/**
- * Verifies that decoding the Huffman data results in the original strings.
- * @param head Strings
- * @param root Root of Huffman tree
- */
-static int verify_data_integrity(string_list_t *head, huffman_node_t *root)
-{
-    string_list_t *str;
-    unsigned char *buf = 0;
-    int max_len = 0;
-    for (str = head; str != NULL; str = str->next) {
-        int len = strlen((char *)str->text);
-        if (len > max_len) {
-            buf = (unsigned char *)realloc(buf, len + 1);
-            max_len = len;
-        }
-        decode_string(root, str->huff_data, len, buf);
-        if (strcmp((char *)buf, (char *)str->text)) {
-            fprintf(stderr, "*** fatal error: decoded string is not equal to original string\n");
-            fprintf(stderr, "    original: %s\n", str->text);
-            fprintf(stderr, "    decoded:  %s\n", buf);
-            return 0;
-        }
-
-    }
-    free(buf);
     return 1;
 }
 
-/**
- * Writes a chunk of data as assembly .db statements.
- * @param out File to write to
- * @param label Data label
- * @param comment Comment that describes the data
- * @param buf Data
- * @param size Total number of bytes
- * @param cols Number of columns
- */
-static void write_chunk(FILE *out, const char *label, const char *comment,
-                        const unsigned char *buf, int size, int cols)
-{
-    int i, j, k, m;
-    int has_label = (label && strlen(label)) ? 1 : 0;
-    int has_comment = (comment && strlen(comment)) ? 1 : 0;
-    if (has_label)
-        fprintf(out, "%s:", label);
-    if (has_comment) {
-        if (has_label)
-            fprintf(out, " ");
-        fprintf(out, "; %s", comment);
-    }
-    fprintf(out, "\n");
-    k=0;
-    for (i=0; i<size/cols; i++) {
-        fprintf(out, ".db ");
-        for (j=0; j<cols-1; j++) {
-            fprintf(out, "$%.2X,", buf[k++]);
-        }
-        fprintf(out, "$%.2X\n", buf[k++]);
-    }
-    m = size % cols;
-    if (m > 0) {
-        fprintf(out, ".db ");
-        for (j=0; j<m-1; j++) {
-            fprintf(out, "$%.2X,", buf[k++]);
-        }
-        fprintf(out, "$%.2X\n", buf[k++]);
-    }
-}
-
-/**
- * Encodes the strings and writes the encoded data to file.
- * @param out File to write to
- * @param head Head of list of strings to encode & write
- * @param label_prefix
- */
 static void write_huffman_strings(FILE *out, const string_list_t *head,
                                   const char *label_prefix)
 {
-    const string_list_t *string;
-    int string_id = 0;
-    for (string = head; string != NULL; string = string->next) {
-        char strlabel[256];
-        char strcomment[80];
-
-        sprintf(strlabel, "%sString%d", label_prefix, string_id++);
-
-        strcpy(strcomment, "\"");
-        if (strlen((char *)string->text) < 40) {
-            strcat(strcomment, (char *)string->text);
-        } else {
-            strncat(strcomment, (char *)string->text, 37);
-            strcat(strcomment, "...");
+    size_t id = 0;
+    for (const string_list_t *str = head; str; str = str->next) {
+        const char *text = (const char *)str->text;
+        int shorten = strlen(text) >= 40;
+        fprintf(out, "%sString%zu: ; \"%.*s%s\"\n", label_prefix, id++,
+                shorten ? 37 : 39, text, shorten ? "..." : "");
+        for (size_t i = 0; i < str->huff_size; ++i) {
+            fprintf(out, "%s$%02X", i % 16 ? "," : ".db ", str->huff_data[i]);
+            if (i % 16 == 15 || i + 1 == str->huff_size)
+                fputc('\n', out);
         }
-        strcat(strcomment, "\"");
-
-        /* Write encoded data */
-        write_chunk(out, strlabel, strcomment,
-                    string->huff_data, string->huff_size, 16);
     }
 }
 
@@ -471,7 +355,7 @@ static void write_huffman_strings(FILE *out, const string_list_t *head,
  * Destroys a string list.
  * @param lst The list to destroy
  */
-void destroy_string_list(string_list_t *lst)
+static void destroy_string_list(string_list_t *lst)
 {
     string_list_t *tmp;
     for ( ; lst != 0; lst = tmp) {
@@ -485,7 +369,7 @@ void destroy_string_list(string_list_t *lst)
 static char program_version[] = "huffpuff 1.0.6";
 
 /* Prints usage message and exits. */
-static void usage()
+static void usage(void)
 {
     printf(
         "Usage: huffpuff [--character-map=FILE]\n"
@@ -500,7 +384,7 @@ static void usage()
 }
 
 /* Prints help message and exits. */
-static void help()
+static void help(void)
 {
     printf("Usage: huffpuff [OPTION...] FILE\n"
            "huffpuff encodes strings using Huffman compression.\n\n"
@@ -523,7 +407,7 @@ static void help()
 }
 
 /* Prints version and exits. */
-static void version()
+static void version(void)
 {
     printf("%s\n", program_version);
     exit(0);
@@ -532,13 +416,27 @@ static void version()
 /**
  * Program entrypoint.
  */
+static int same_file(const char *a, const char *b)
+{
+    struct stat src, dst;
+    return a && b && (!strcmp(a, b) ||
+        (stat(a, &src) == 0 && stat(b, &dst) == 0 &&
+         src.st_dev == dst.st_dev && src.st_ino == dst.st_ino));
+}
+
+static int close_output(FILE *fp)
+{
+    int failed = ferror(fp);
+    return fclose(fp) == 0 && !failed;
+}
+
 int main(int argc, char **argv)
 {
-    int char_count;
-    int string_count;
-    int encoded_size;
+    size_t char_count;
+    size_t string_count;
+    size_t encoded_size;
     unsigned char charmap[256];
-    int frequencies[256];
+    size_t frequencies[256];
     huffman_node_t *leaf_nodes[256];
     huffman_node_t *code_nodes[256];
     huffman_node_t *root;
@@ -551,8 +449,8 @@ int main(int argc, char **argv)
     int ignore_case = 0;
     const char *input_filename = 0;
     const char *charmap_filename = 0;
-    const char *table_output_filename = 0;
-    const char *data_output_filename = 0;
+    const char *table_output_filename = "huffpuff.tab.asm";
+    const char *data_output_filename = "huffpuff.dat.asm";
     const char *table_label = "";
     const char *node_label_prefix = "";
     const char *string_table_label = "";
@@ -562,8 +460,8 @@ int main(int argc, char **argv)
 
     /* Process arguments. */
     {
-        char *p;
-        while ((p = *(++argv))) {
+        for (int i = 1; i < argc; ++i) {
+            const char *p = argv[i];
             if (!strncmp("--", p, 2)) {
                 const char *opt = &p[2];
                 if (!strncmp("character-map=", opt, 14)) {
@@ -583,12 +481,16 @@ int main(int argc, char **argv)
                     generate_string_table = 1;
                 } else if (!strncmp("string-table-label=", opt, 19)) {
                     string_table_label = &opt[19];
+                    generate_string_table = 1;
                 } else if (!strncmp("append-byte=", opt, 12)) {
-                    append_byte = strtol(&opt[12], 0, 0);
-                    if ((append_byte < 0) || (append_byte >= 256)) {
+                    char *end;
+                    errno = 0;
+                    long value = strtol(&opt[12], &end, 0);
+                    if (errno == ERANGE || end == &opt[12] || *end || value < 0 || value > 255) {
                         fprintf(stderr, "huffpuff: --append-byte: value must be in range 0..255\n");
                         return(-1);
                     }
+                    append_byte = (int)value;
                 } else if (!strcmp("ignore-case", opt)) {
                     ignore_case = 1;
                 } else if (!strcmp("verbose", opt)) {
@@ -604,10 +506,22 @@ int main(int argc, char **argv)
 			    "Try `huffpuff --help' or `huffpuff --usage' for more information.\n", p);
                     return(-1);
                 }
+            } else if (input_filename) {
+                fprintf(stderr, "huffpuff: expected at most one input file\n");
+                return EXIT_FAILURE;
             } else {
                 input_filename = p;
             }
         }
+    }
+
+    if (same_file(table_output_filename, data_output_filename) ||
+        same_file(table_output_filename, input_filename) ||
+        same_file(data_output_filename, input_filename) ||
+        same_file(table_output_filename, charmap_filename) ||
+        same_file(data_output_filename, charmap_filename)) {
+        fprintf(stderr, "huffpuff: input and output files must be distinct\n");
+        return EXIT_FAILURE;
     }
 
     /* Set default character mapping f(c)=c */
@@ -642,7 +556,12 @@ int main(int argc, char **argv)
     if (verbose)
         fprintf(stdout, "reading strings\n");
     strings = read_strings(input, ignore_case, frequencies, &char_count, &string_count);
-    fclose(input);
+    int read_error = ferror(input);
+    if (fclose(input) != 0 || read_error) {
+        fprintf(stderr, "huffpuff: failed to read input\n");
+        destroy_string_list(strings);
+        return EXIT_FAILURE;
+    }
 
     /* Create Huffman leaf nodes. */
     if (verbose)
@@ -681,39 +600,30 @@ int main(int argc, char **argv)
     /* Sanity check */
     if (verbose)
         fprintf(stdout, "verifying output integrity\n");
-    if (!verify_data_integrity(strings, root)) {
-        assert(0);
+    if (!verify_data_integrity(strings, root, append_byte)) {
+        fprintf(stderr, "huffpuff: encoded data failed verification\n");
         /* Cleanup */
         huffman_delete_node(root);
         destroy_string_list(strings);
         return(-1);
     }
 
-    /* Prepare output */
-    if (!table_output_filename) {
-        table_output_filename = "huffpuff.tab.asm";
-    }
-    table_output = fopen(table_output_filename, "wt");
+    int result = EXIT_FAILURE;
+    table_output = fopen(table_output_filename, "w");
     if (!table_output) {
-        fprintf(stderr, "error: failed to open `%s' for writing\n",
-                table_output_filename);
-        /* Cleanup */
-        huffman_delete_node(root);
-        destroy_string_list(strings);
-        return(-1);
+        fprintf(stderr, "huffpuff: failed to open '%s' for writing\n", table_output_filename);
+        goto cleanup;
     }
-
-    if (!data_output_filename) {
-        data_output_filename = "huffpuff.dat.asm";
+    if (same_file(table_output_filename, data_output_filename)) {
+        fprintf(stderr, "huffpuff: outputs must be distinct\n");
+        fclose(table_output);
+        goto cleanup;
     }
-    data_output = fopen(data_output_filename, "wt");
+    data_output = fopen(data_output_filename, "w");
     if (!data_output) {
-        fprintf(stderr, "error: failed to open `%s' for writing\n",
-                data_output_filename);
-        /* Cleanup */
-        huffman_delete_node(root);
-        destroy_string_list(strings);
-        return(-1);
+        fprintf(stderr, "huffpuff: failed to open '%s' for writing\n", data_output_filename);
+        fclose(table_output);
+        goto cleanup;
     }
     fprintf(data_output, "; Huffman-encoded string data automatically generated by huffpuff.\n");
 
@@ -725,18 +635,18 @@ int main(int argc, char **argv)
         fprintf(table_output, "%s:\n", table_label);
     write_huffman_codes(table_output, root, charmap, node_label_prefix);
 
-    fclose(table_output);
+    int table_ok = close_output(table_output);
 
     if (generate_string_table) {
         /* Print string pointer table */
-        int i;
+        size_t i;
         string_list_t *lst;
         if (verbose)
             fprintf(stdout, "writing string pointer table\n");
         if (string_table_label && strlen(string_table_label))
             fprintf(data_output, "%s:\n", string_table_label);
         for (i = 0, lst = strings; lst != 0; lst = lst->next, ++i) {
-            fprintf(data_output, ".dw %sString%d\n",
+            fprintf(data_output, ".dw %sString%zu\n",
                     string_label_prefix, i);
         }
     }
@@ -746,14 +656,22 @@ int main(int argc, char **argv)
         fprintf(stdout, "writing encoded string data\n");
     write_huffman_strings(data_output, strings, string_label_prefix);
 
-    fclose(data_output);
+    if (!close_output(data_output) || !table_ok) {
+        fprintf(stderr, "huffpuff: failed to write output\n");
+        goto cleanup;
+    }
+    if (verbose) {
+        if (char_count) {
+            double percent = (double)encoded_size * 100.0 / (double)char_count;
+            fprintf(stdout, "compressed size: %u%%\n", (unsigned int)percent);
+        } else {
+            fprintf(stdout, "compressed size: 0 B (empty input)\n");
+        }
+    }
+    result = EXIT_SUCCESS;
 
-    if (verbose)
-        fprintf(stdout, "compressed size: %d%%\n", (encoded_size*100) / char_count);
-
-    /* Cleanup */
+cleanup:
     huffman_delete_node(root);
     destroy_string_list(strings);
-
-    return 0;
+    return result;
 }
