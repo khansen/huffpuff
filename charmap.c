@@ -33,6 +33,7 @@
  * ?=0x63
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -82,12 +83,12 @@ static int get_key(char *s, int *i, unsigned char *d)
 {
     unsigned char key;
     /* Read first character */
-    key = s[(*i)++];
+    key = (unsigned char)s[(*i)++];
     /* Make sure we've not hit end of string */
     if ((key == '\0') || (key == '\n')) { return 0; }
     /* Check if escape character */
     if (key == '\\') {
-        key = s[(*i)++];
+        key = (unsigned char)s[(*i)++];
         /* Make sure we've not hit end of string */
         if ((key == '\0') || (key == '\n')) { return 0; }
         /* Convert to C escape char if applicable */
@@ -111,14 +112,24 @@ static int get_key(char *s, int *i, unsigned char *d)
  * Parses a value.
  * @param s Pointer to first character of value
  */
-static unsigned char get_value(char *s)
+static int get_value(const char *s, unsigned char *value)
 {
-    if (s[0] == '$') {
-        return strtol(&s[1], NULL, 16);
-    } else if (s[0] == '%') {
-        return strtol(&s[1], NULL, 2);
+    int base = 0;
+    if (*s == '$' || *s == '%') {
+        base = *s == '$' ? 16 : 2;
+        ++s;
     }
-    return strtol(s, NULL, 0);
+    char *end;
+    errno = 0;
+    long number = strtol(s, &end, base);
+    if (errno == ERANGE || end == s || number < 0 || number > 255)
+        return 0;
+    while (IS_SPACE(*end))
+        ++end;
+    if (*end && *end != '#')
+        return 0;
+    *value = (unsigned char)number;
+    return 1;
 }
 
 /**
@@ -133,29 +144,33 @@ int charmap_parse(const char *filename, unsigned char *map)
     FILE *fp;
     char line[1024];
     /* Attempt to open the file */
-    fp = fopen(filename, "rt");
+    fp = fopen(filename, "r");
     if (fp == NULL) {
         return 0;
     }
     /* Reset line counter */
     lineno = 0;
     /* Read mappings */
-    while (fgets(line, 1023, fp) != NULL) {
+    while (fgets(line, sizeof line, fp) != NULL) {
         unsigned char key;
         unsigned char hkey;
         unsigned char value;
         int i;
         /* Increase line number */
         lineno++;
-        /* Comment? */
-        if (line[0] == '#')
+        if (!strchr(line, '\n') && !feof(fp)) {
+            maperr(filename, lineno, "line too long");
+            goto error;
+        }
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!line[0] || line[0] == '#')
             continue;
         /* Reset line index */
         i = 0;
         /* Read key */
         if (get_key(line, &i, &key) == 0) {
             maperr(filename, lineno, "key expected");
-            continue;
+            goto error;
         }
         /* Check if this is a range definition */
         if (line[i] == '-') {
@@ -164,12 +179,12 @@ int charmap_parse(const char *filename, unsigned char *map)
             /* Read high key */
             if (get_key(line, &i, &hkey) == 0) {
                 maperr(filename, lineno, "high limit key expected");
-                continue;
+                goto error;
             }
             /* Make sure hkey larger or equal to key */
             if (hkey < key) {
                 maperr(filename, lineno, "invalid range");
-                continue;
+                goto error;
             }
         }
         else {
@@ -180,26 +195,25 @@ int charmap_parse(const char *filename, unsigned char *map)
         /* Verify = */
         if (line[i] != '=') {
             maperr(filename, lineno, "`=' expected");
-            continue;
+            goto error;
         }
         /* Eat = */
         i++;
         /* Eat whitespace */
         eat_ws(line, &i);
-        /* Make sure we've not hit end of string */
-        if ((line[i] == '\0') || (line[i] == '\n')) {
-            maperr(filename, lineno, "value expected");
-            return 0;
+        if (!get_value(&line[i], &value) || value + (hkey - key) > 255) {
+            maperr(filename, lineno, "expected a mapping within 0..255");
+            goto error;
         }
-        /* Read value */
-        value = get_value(&line[i]);
-        /* Store mapping(s) */
-        for (; key <= hkey; key++) {
-            map[key] = value++;
-        }
+        /* A byte-sized counter would wrap at the last possible key. */
+        for (int c = key; c <= hkey; ++c)
+            map[c] = (unsigned char)(value + (c - key));
     }
-    /* Close the file */
+    if (ferror(fp))
+        goto error;
+    return fclose(fp) == 0;
+
+error:
     fclose(fp);
-    /* Success */
-    return 1;
+    return 0;
 }

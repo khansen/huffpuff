@@ -8,5 +8,9 @@ text, e.g. for cut scenes or NPC interaction.
 
 See INSTALL for installation instructions.
 
+Run "make test" with Python 3 to build huffpuff and test the CLI.
+The suite decodes the generated assembly independently and compares
+the results with the original strings or their mapped byte values.
+
 See doc/index.html for documentation, or do "man huffpuff" after
 installation.

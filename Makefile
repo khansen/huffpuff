@@ -1,5 +1,6 @@
 INSTALL = install
-CFLAGS = -Wall -g
+CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -Wconversion -g
+PYTHON ?= python3
 LFLAGS =
 OBJS = charmap.o huffpuff.o
 
@@ -15,8 +16,14 @@ docbookxsldir = /sw/share/xml/xsl/docbook-xsl
 huffpuff: $(OBJS)
 	$(CC) $(LFLAGS) $(OBJS) -o huffpuff
 
+$(OBJS): charmap.h
+huffpuff.o: huffpuff.h
+
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
+
+test: huffpuff
+	$(PYTHON) tests/test_huffpuff.py
 
 install: huffpuff
 	$(INSTALL) -m 0755 huffpuff $(bindir)
@@ -29,4 +36,4 @@ doc: huffpuff-refentry.docbook
 clean:
 	rm -f $(OBJS) huffpuff huffpuff.exe
 
-.PHONY: clean install
+.PHONY: test clean install
